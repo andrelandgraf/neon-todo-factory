@@ -2,6 +2,7 @@ import { McpServer, createMcpHandler } from "@modelcontextprotocol/server";
 import { parseTriggerDelivery } from "@neon/functions/triggers";
 import { randomUUID, timingSafeEqual } from "node:crypto";
 import { z } from "zod";
+import { env } from "./env.ts";
 import { launch, log, task, tick } from "./factory.ts";
 import { defaultBranch } from "./github.ts";
 import * as jobs from "./jobs.ts";
@@ -41,6 +42,7 @@ function server(): McpServer {
     },
     async ({ request }) => {
       const job = await launch(task(`task:${randomUUID().slice(0, 8)}`, request, await defaultBranch()));
+      if (!job) return { ...json({ error: "The factory is running as many jobs as it allows. Try again when one finishes." }), isError: true };
       return json(job);
     },
   );
@@ -50,12 +52,9 @@ function server(): McpServer {
 
 const mcp = createMcpHandler(server, { onerror: (error) => console.error("[mcp]", error) });
 
-const token = process.env.FACTORY_TOKEN;
-if (!token || token.length < 32) throw new Error("FACTORY_TOKEN must be set to at least 32 characters.");
-
 function authorized(request: Request): boolean {
   const presented = Buffer.from(request.headers.get("authorization") ?? "");
-  const expected = Buffer.from(`Bearer ${token}`);
+  const expected = Buffer.from(`Bearer ${env.FACTORY_TOKEN}`);
   return presented.length === expected.length && timingSafeEqual(presented, expected);
 }
 

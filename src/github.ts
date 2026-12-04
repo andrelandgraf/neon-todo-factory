@@ -1,32 +1,25 @@
 import { z } from "zod";
-
-const REPO = process.env.GITHUB_REPO!;
-
-// Anyone can open an issue or a pull request on a public repo; only these authors start jobs.
-const TRUSTED = ["OWNER", "MEMBER", "COLLABORATOR"];
+import { env } from "./env.ts";
 
 const Issue = z.object({
   number: z.number(),
   title: z.string(),
   body: z.string().nullable(),
-  author_association: z.string(),
+  user: z.object({ login: z.string() }),
   pull_request: z.unknown().optional(),
 });
 
-const Pull = Issue.extend({
-  head: z.object({ ref: z.string() }),
-  base: z.object({ ref: z.string() }),
-});
+const Pull = Issue.extend({ base: z.object({ ref: z.string() }) });
 
 const Created = z.object({ number: z.number(), html_url: z.string() });
 
 async function github<T>(schema: z.ZodType<T>, path: string, init: { method?: string; body?: unknown } = {}): Promise<T> {
   const method = init.method ?? "GET";
-  const response = await fetch(`https://api.github.com/repos/${REPO}${path}`, {
+  const response = await fetch(`https://api.github.com/repos/${env.GITHUB_REPO}${path}`, {
     method,
     headers: {
       accept: "application/vnd.github+json",
-      authorization: `Bearer ${process.env.GITHUB_TOKEN}`,
+      authorization: `Bearer ${env.GITHUB_TOKEN}`,
       "x-github-api-version": "2022-11-28",
     },
     body: init.body === undefined ? undefined : JSON.stringify(init.body),
@@ -35,18 +28,28 @@ async function github<T>(schema: z.ZodType<T>, path: string, init: { method?: st
   return schema.parse(await response.json());
 }
 
+// Anyone can open an issue or a pull request on a public repo. Agents run with a write token, so only authors who can push start jobs.
+async function byPushers<T extends { user: { login: string } }>(items: T[]): Promise<T[]> {
+  const pushers = new Set<string>();
+  for (const login of new Set(items.map((item) => item.user.login))) {
+    const { permission } = await github(z.object({ permission: z.string() }), `/collaborators/${encodeURIComponent(login)}/permission`);
+    if (permission === "admin" || permission === "write") pushers.add(login);
+  }
+  return items.filter((item) => pushers.has(item.user.login));
+}
+
 export async function defaultBranch(): Promise<string> {
   return (await github(z.object({ default_branch: z.string() }), "")).default_branch;
 }
 
+// The 100 most recent of each.
 export async function openIssues() {
-  const issues = await github(z.array(Issue), "/issues?state=open&per_page=50");
-  return issues.filter((issue) => !issue.pull_request && TRUSTED.includes(issue.author_association));
+  const issues = await github(z.array(Issue), "/issues?state=open&per_page=100");
+  return byPushers(issues.filter((issue) => !issue.pull_request));
 }
 
 export async function openPulls() {
-  const pulls = await github(z.array(Pull), "/pulls?state=open&per_page=50");
-  return pulls.filter((pull) => TRUSTED.includes(pull.author_association));
+  return byPushers(await github(z.array(Pull), "/pulls?state=open&per_page=100"));
 }
 
 export async function createPull(branch: string, title: string, body: string) {

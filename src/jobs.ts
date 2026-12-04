@@ -1,5 +1,6 @@
 import { attachDatabasePool } from "@neon/functions";
 import { Pool } from "pg";
+import { env } from "./env.ts";
 
 export type Kind = "change" | "fix" | "review";
 
@@ -15,7 +16,9 @@ export type Job = {
   finished_at: Date | null;
 };
 
-const pool = new Pool({ connectionString: process.env.DATABASE_URL, max: 5 });
+const MAX_RUNNING = 3;
+
+const pool = new Pool({ connectionString: env.DATABASE_URL, max: 5 });
 attachDatabasePool(pool);
 
 let schema: Promise<unknown> | undefined;
@@ -37,11 +40,18 @@ async function query<T extends object>(sql: string, params: unknown[] = []): Pro
   return (await pool.query<T>(sql, params)).rows;
 }
 
-// The primary key makes each signal start at most one job, however often it is seen.
+/**
+ * Creates the job for a signal, or returns undefined when the signal already has one or
+ * MAX_RUNNING jobs are active. The primary key makes each signal start one job, however often it is seen.
+ */
 export async function claim(key: string, kind: Kind, title: string, data: Job["data"]): Promise<Job | undefined> {
   const [job] = await query<Job>(
-    `INSERT INTO jobs (key, kind, title, data) VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING RETURNING *`,
-    [key, kind, title, data],
+    `INSERT INTO jobs (key, kind, title, data)
+     SELECT $1, $2, $3, $4
+     WHERE (SELECT count(*) FROM jobs WHERE status IN ('running', 'publishing')) < $5
+     ON CONFLICT DO NOTHING
+     RETURNING *`,
+    [key, kind, title, data, MAX_RUNNING],
   );
   return job;
 }
@@ -50,8 +60,8 @@ export async function setVm(key: string, vmId: string): Promise<void> {
   await query(`UPDATE jobs SET vm_id = $2 WHERE key = $1`, [key, vmId]);
 }
 
-export function running(): Promise<Job[]> {
-  return query<Job>(`SELECT * FROM jobs WHERE status = 'running' ORDER BY created_at`);
+export function active(): Promise<Job[]> {
+  return query<Job>(`SELECT * FROM jobs WHERE status IN ('running', 'publishing') ORDER BY created_at`);
 }
 
 // Only one tick publishes a job, even when two ticks overlap.

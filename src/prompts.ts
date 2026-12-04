@@ -1,4 +1,6 @@
-const repo = process.env.GITHUB_REPO;
+import { env } from "./env.ts";
+
+const repo = env.GITHUB_REPO;
 
 const finish = `Install dependencies and run the repository's typecheck, lint, build, and tests if it has them, and fix what fails. Do not commit or push; the factory does that.
 
@@ -33,24 +35,26 @@ ${finish}`;
 export const REVIEWERS = ["security", "ux", "engineering"] as const;
 export type Reviewer = (typeof REVIEWERS)[number];
 
-export const REVIEW_TITLES: Record<Reviewer, string> = {
-  security: "Security review",
-  ux: "User experience review",
-  engineering: "Engineering review",
-};
-
-const focus: Record<Reviewer, string> = {
-  security:
-    "security: vulnerabilities the change introduces, such as missing authentication or authorization, unvalidated input at a trust boundary, injection, secrets in code or logs, and data exposed to the wrong user",
-  ux: "user experience: what a user sees and does after this change, including copy, loading, empty, and error states, accessibility, and flows that now break",
-  engineering:
-    "engineering: correctness, error handling, tests, readability, and anything the change adds that the request did not need",
+export const reviewers: Record<Reviewer, { title: string; focus: string }> = {
+  security: {
+    title: "Security review",
+    focus:
+      "security: vulnerabilities the change introduces, such as missing authentication or authorization, unvalidated input at a trust boundary, injection, secrets in code or logs, and data exposed to the wrong user",
+  },
+  ux: {
+    title: "User experience review",
+    focus: "user experience: what a user sees and does after this change, including copy, loading, empty, and error states, accessibility, and flows that now break",
+  },
+  engineering: {
+    title: "Engineering review",
+    focus: "engineering: correctness, error handling, tests, readability, and anything the change adds that the request did not need",
+  },
 };
 
 export function review(reviewer: Reviewer, pull: number, title: string, base: string): string {
   return `You are reviewing pull request #${pull} "${title}" in ${repo}. Its head is checked out; \`git diff origin/${base}...HEAD\` shows the change.
 
-Review it for ${focus[reviewer]}. Judge only that, and only what this pull request changes. Do not modify any files.
+Review it for ${reviewers[reviewer].focus}. Judge only that, and only what this pull request changes. Do not modify any files.
 
 Reply with the review in Markdown and nothing else: each finding with its file and line, why it matters, and the fix, most severe first. If there is nothing to fix, reply "No findings."`;
 }

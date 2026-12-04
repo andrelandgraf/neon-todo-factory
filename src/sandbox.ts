@@ -1,6 +1,7 @@
 import { Freestyle } from "freestyle";
+import { env } from "./env.ts";
 
-const freestyle = new Freestyle();
+const freestyle = new Freestyle({ apiKey: env.FREESTYLE_API_KEY });
 const HOME = "/home/ubuntu";
 const PI = "@earendil-works/pi-coding-agent@1.7.0";
 const MODEL = "claude-opus-5-5";
@@ -10,17 +11,17 @@ export type Agent = { name: string; prompt: string };
 export type Outcome = { ok: boolean; pushed: boolean; outputs: Record<string, string>; log: string };
 
 // Pi reads the gateway token from the job's environment at request time.
-const models = () => ({
+const models = {
   providers: {
     neon: {
-      baseUrl: `${process.env.NEON_AI_GATEWAY_BASE_URL}/anthropic`,
+      baseUrl: `${env.NEON_AI_GATEWAY_BASE_URL}/anthropic`,
       api: "anthropic-messages",
       apiKey: "$NEON_AI_GATEWAY_TOKEN",
       // Opus 5.5 rejects Pi's default thinking request.
       models: [{ id: MODEL, reasoning: true, input: ["text", "image"], contextWindow: 1_000_000, maxTokens: 64_000, compat: { forceAdaptiveThinking: true, supportsTemperature: false } }],
     },
   },
-});
+};
 
 function script(ref: string, agents: Agent[], branch?: string): string {
   const run = agents.map((a) => `pi --print --approve --no-session --no-mcp --model neon/${MODEL} @/tmp/prompts/${a.name}.md > ~/out/${a.name}.md & pids+=($!)`);
@@ -32,14 +33,15 @@ if ! git diff --cached --quiet; then
   touch ~/out/pushed
 fi`
     : "";
+  // The status file appears only once it holds the exit code.
   return `set -euo pipefail
 exec > ~/job.log 2>&1
-trap 'echo $? > ~/status' EXIT
+trap 'echo $? > ~/status.tmp && mv ~/status.tmp ~/status' EXIT
 npm install --global --prefix ~/.local --silent ${PI}
 export PATH="$HOME/.local/bin:$PATH"
 mkdir -p ~/.pi/agent ~/out
 cp /tmp/models.json ~/.pi/agent/models.json
-git clone --quiet "https://x-access-token:$GITHUB_TOKEN@github.com/${process.env.GITHUB_REPO}.git" ~/repo
+git clone --quiet "https://x-access-token:$GITHUB_TOKEN@github.com/${env.GITHUB_REPO}.git" ~/repo
 cd ~/repo
 git fetch --quiet origin ${ref}
 git checkout --quiet FETCH_HEAD
@@ -57,22 +59,25 @@ export async function start(ref: string, agents: Agent[], branch?: string): Prom
     ttlSeconds: 60 * 60,
     firewall: { rules: [{ action: "allow", source: {}, destination: { public: true } }] },
   });
-  await vm.fs.writeTextFile("/tmp/models.json", JSON.stringify(models()));
+  await vm.fs.writeTextFile("/tmp/models.json", JSON.stringify(models));
   for (const agent of agents) await vm.fs.writeTextFile(`/tmp/prompts/${agent.name}.md`, agent.prompt);
   await vm.fs.writeTextFile("/tmp/job.sh", script(ref, agents, branch));
   // An exec returns once nothing holds its output open, so the job detaches.
   await vm.exec({
     command: "setsid -f bash /tmp/job.sh < /dev/null > /dev/null 2>&1",
-    env: { GITHUB_TOKEN: process.env.GITHUB_TOKEN!, NEON_AI_GATEWAY_TOKEN: process.env.NEON_AI_GATEWAY_TOKEN! },
+    env: { GITHUB_TOKEN: env.GITHUB_TOKEN, NEON_AI_GATEWAY_TOKEN: env.NEON_AI_GATEWAY_TOKEN },
   });
   return vmId;
 }
+
+// Agents can echo the job's tokens; nothing read from a VM is stored or posted with them.
+const mask = (text: string) => text.replaceAll(env.GITHUB_TOKEN, "***").replaceAll(env.NEON_AI_GATEWAY_TOKEN, "***");
 
 // The last `bytes` of a file. Freestyle refuses a read that starts at the end of the file, so an empty file is "".
 async function tail(vmId: string, path: string, bytes = Infinity): Promise<string> {
   const { fs } = freestyle.vms.ref(vmId);
   const { size } = await fs.stat(path);
-  return size === 0 ? "" : fs.readTextFile(path, { offset: Math.max(0, size - bytes) });
+  return size === 0 ? "" : mask(await fs.readTextFile(path, { offset: Math.max(0, size - bytes) }));
 }
 
 export function log(vmId: string): Promise<string> {

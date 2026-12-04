@@ -2,11 +2,10 @@ import * as github from "./github.ts";
 import * as jobs from "./jobs.ts";
 import type { Job, Kind } from "./jobs.ts";
 import * as prompts from "./prompts.ts";
-import { REVIEW_TITLES, REVIEWERS } from "./prompts.ts";
+import { REVIEWERS, reviewers } from "./prompts.ts";
 import * as sandbox from "./sandbox.ts";
 import * as sentry from "./sentry.ts";
 
-const MAX_RUNNING = 3;
 // Shorter than the VM's one-hour lifetime, so a timed-out job's VM still exists to delete.
 const TIMEOUT_MS = 50 * 60_000;
 
@@ -34,7 +33,6 @@ export function task(key: string, request: string, base: string, data: Job["data
   };
 }
 
-// Production errors first, then issues, then reviews.
 async function signals(): Promise<Signal[]> {
   const [base, errors, issues, pulls] = await Promise.all([github.defaultBranch(), sentry.unresolvedIssues(), github.openIssues(), github.openPulls()]);
   const fixes = errors.map((error): Signal => {
@@ -60,7 +58,7 @@ async function signals(): Promise<Signal[]> {
   return [...fixes, ...changes, ...reviews];
 }
 
-/** Claims the signal's job and boots its VM. Returns undefined when the signal already has a job. */
+/** Claims the signal's job and boots its VM. Returns undefined when the signal already has a job or the factory is full. */
 export async function launch(signal: Signal): Promise<Job | undefined> {
   const job = await jobs.claim(signal.key, signal.kind, signal.title, signal.data);
   if (!job) return undefined;
@@ -79,7 +77,7 @@ async function publish(job: Job, outcome: sandbox.Outcome): Promise<string> {
   if (job.kind === "review") {
     const pull = need(job.data.pull, "pull request");
     const urls = [];
-    for (const name of REVIEWERS) urls.push(await github.comment(pull, `### ${REVIEW_TITLES[name]}\n\n${need(outcome.outputs[name], `${name} review`)}`));
+    for (const name of REVIEWERS) urls.push(await github.comment(pull, `### ${reviewers[name].title}\n\n${need(outcome.outputs[name], `${name} review`)}`));
     return urls.join("\n");
   }
   const message = need(outcome.outputs.agent, "agent output");
@@ -88,19 +86,23 @@ async function publish(job: Job, outcome: sandbox.Outcome): Promise<string> {
   const source = job.kind === "fix" ? `Fixes ${job.data.permalink}` : job.data.issue ? `Closes #${job.data.issue}` : "";
   const pull = await github.createPull(branch(job.key), title, `${body.join("\n").trim()}\n\n${source}`.trim());
   if (job.kind === "fix") {
-    await github.mergePull(pull.number);
-    await sentry.resolve(need(job.data.sentry, "Sentry issue"));
+    try {
+      await github.mergePull(pull.number);
+      await sentry.resolve(need(job.data.sentry, "Sentry issue"));
+    } catch (error) {
+      throw new Error(`${pull.html_url}: ${error}`);
+    }
   }
   return pull.html_url;
 }
 
 async function sync(job: Job): Promise<void> {
   if (Date.now() - job.created_at.getTime() > TIMEOUT_MS) {
-    await jobs.finish(job.key, "failed", "timed out");
+    await jobs.finish(job.key, "failed", `timed out in ${job.status}`);
     if (job.vm_id) await sandbox.stop(job.vm_id);
     return;
   }
-  if (!job.vm_id) return;
+  if (job.status !== "running" || !job.vm_id) return;
   const outcome = await sandbox.outcome(job.vm_id, agents(job));
   if (!outcome || !(await jobs.take(job.key))) return;
   try {
@@ -111,19 +113,15 @@ async function sync(job: Job): Promise<void> {
   await sandbox.stop(job.vm_id);
 }
 
-/** One pass, every minute: publish finished jobs, then start jobs for new signals. */
+/** One pass, every minute: publish finished jobs, then start jobs for new signals, Sentry errors first. */
 export async function tick(): Promise<{ started: string[] }> {
-  for (const job of await jobs.running()) {
+  for (const job of await jobs.active()) {
     await sync(job).catch((error) => console.error(`[factory] ${job.key} did not sync`, error));
   }
-  let free = MAX_RUNNING - (await jobs.running()).length;
   const started: string[] = [];
   for (const signal of await signals()) {
-    if (free <= 0) break;
     const job = await launch(signal);
-    if (!job) continue;
-    started.push(job.key);
-    free -= 1;
+    if (job) started.push(job.key);
   }
   return { started };
 }
